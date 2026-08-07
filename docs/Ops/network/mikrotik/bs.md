@@ -1,27 +1,52 @@
-# Dual WAN Active-Passive Failover — TCI Fiber + Irancell TD-LTE
+# Dual WAN Active-Passive Failover — hAP ax lite + Irancell
 
-Build runbook for a second MikroTik router: TCI fiber as primary, Irancell TD-LTE as
-backup, with automatic failover **and** automatic failback.
+Build runbook for a **MikroTik hAP ax lite**: TCI fiber as primary, Irancell TD-LTE as
+backup, **both uplinks wired**, with automatic failover and automatic failback.
 
 Adapted from [active-passive-ha.md](active-passive-ha.md), which documents the same
-design on a hAP ax³ with a ZiTel TD-LTE backup. Read that one for the reasoning behind
-each mechanism — this file is the executable sequence.
+failover design on a hAP ax³. Read that one for the reasoning behind each mechanism —
+this file is the executable sequence, with the hardware differences worked in.
+
+## Port and radio plan
+
+| Interface | Role |
+| --- | --- |
+| `ether1` | **WAN1** — TCI fiber (primary, distance 1) |
+| `ether2` | **WAN2** — Irancell TD-LTE (backup, distance 2) |
+| `ether3`, `ether4` | LAN — bridge ports |
+| `wifi1` | LAN — client AP, 2.4 GHz, **dedicated** |
+
+Both uplinks on cable means the single 2.4 GHz radio serves clients only. No station
+mode, no virtual AP, no shared channel, no halved throughput — the radio picks its own
+channel and runs at full duty.
+
+> **Only two wired LAN ports remain.** The hAP ax lite has four ports total and two are
+> now uplinks. If more than two wired devices are needed, put a cheap unmanaged switch
+> on `ether4`.
 
 ## Differences from the reference build
 
-| | Reference build | This build |
+| | Reference build (ax³) | This build (ax lite) |
 | --- | --- | --- |
+| Device | hAP ax³ | **hAP ax lite (L41G-2axD)** |
+| Radios | 2 (2.4 + 5 GHz) | **1 — 2.4 GHz only** |
+| Ethernet ports | 5 | **4** |
+| WAN2 attachment | WiFi station (2.4 GHz) | **`ether2`, wired** |
+| Client AP | 5 GHz, dedicated radio | **2.4 GHz, dedicated radio** |
 | WAN2 uplink | ZiTel, `192.168.0.1` | Irancell — **verify, never assume** |
 | LAN subnet | `192.168.8.0/24` | **`192.168.20.0/24`** |
 | WAN2 naming | `*-ZiTel` | `*-Irancell` |
-| Connection-flush match | plain substring | **escaped-dot regex** (see Step 8) |
-| Router model | hAP ax³ | unknown — determined in Step 0 |
+| Connection-flush match | plain substring | **escaped-dot regex** (Step 8) |
 
-### Why `192.168.20.0/24` and not `192.168.8.0/24`
+Wiring WAN2 also removes a whole class of failure the reference build had to design
+around: no SSID to read, no signal level to worry about, no wireless flapping feeding
+false failovers. Link state on `ether2` is unambiguous.
 
-Irancell distributes many **Huawei** LTE CPEs (B310 / B315 / B525 / B535) whose
-default LAN is **`192.168.8.1`** — identical to the reference build's LAN. Reusing it
-would overlap the modem's own subnet and break routing in a way no failover config can
+## Why `192.168.20.0/24` and not `192.168.8.0/24`
+
+Irancell distributes many **Huawei** LTE CPEs (B310 / B315 / B525 / B535) whose default
+LAN is **`192.168.8.1`** — identical to the reference build's LAN. Reusing it would
+overlap the modem's own subnet and break routing in a way no failover config can
 repair.
 
 Other Irancell units are **ZTE** on `192.168.1.1`, which collides with nothing but does
@@ -37,10 +62,6 @@ Fill these in from Step 0 before running anything.
 | --- | --- |
 | `<TCI-GW>` | TCI fiber modem gateway (typically `192.168.100.1`) |
 | `<IRANCELL-GW>` | Irancell modem gateway (`192.168.1.1` or `192.168.8.1`) |
-| `<IRANCELL-SSID>` | Irancell 2.4 GHz SSID, **exactly** as the scan reports it |
-| `<IRANCELL-PASS>` | Irancell WiFi passphrase |
-| `<WAN2-IF>` | the **2.4 GHz** radio — station uplink |
-| `<AP-IF>` | the **5 GHz** radio — client AP |
 | `<AP-SSID>` / `<AP-PASS>` | client WiFi name and passphrase |
 
 ---
@@ -51,19 +72,36 @@ Run before changing anything.
 
 ```routeros
 /system/resource/print
+/system/package/print
 /interface/ethernet/print
-/interface/wifi/radio/print detail
+/interface/wifi/print
 ```
 
-Record the board name, RouterOS version, and above all the **`bands=` field per
-radio**.
+Record and confirm:
 
-> On the reference hAP ax³, `wifi1` was **5 GHz** and `wifi2` was **2.4 GHz** — the
-> reverse of the common assumption. **Do not assume this holds on another model.**
-> Radio 0 reported `5ghz-a/n/ac/ax`; radio 1 reported `2ghz-g/n/ax`. Assign
-> `<WAN2-IF>` and `<AP-IF>` from what the output actually says.
+- **Board name** — expect `hAP ax lite`
+- **RouterOS version** — see the upgrade note below
+- **Package** — must show `wifi-qcom`, meaning the `/interface/wifi` menu applies. If
+  it shows `wireless` instead, this document's wireless syntax is wrong and you need
+  the legacy `/interface/wireless` commands.
+- **Port count** — expect `ether1`–`ether4`. If `ether5` exists, add it to the bridge
+  in Step 2.
+- **Radio count** — expect a single `wifi1`. There is no `wifi2` on this board.
 
-Then, from a laptop plugged into each modem in turn:
+### Upgrade first
+
+Every command here is written for **RouterOS 7.13+**. Older releases differ in ways
+that will bite you — notably the `blackhole` route flag and parts of the
+`/interface/wifi` menu. Upgrade before starting:
+
+```routeros
+/system/package/update check-for-updates
+/system/package/update install
+```
+
+### Modem gateways
+
+From a laptop plugged into each modem in turn:
 
 ```bash
 ip route | grep default
@@ -84,12 +122,14 @@ cannot be worked around later.
 
 Before running it:
 
-- Move the laptop to **ether2–ether5**. `ether1` becomes the fiber WAN and leaves the
-  bridge.
+- Move the laptop to **ether3** or **ether4**. `ether1` and `ether2` both become
+  uplinks and leave the bridge.
+- **Use a cable, not WiFi.** The reset wipes the radio config, and with only one radio
+  there is no second band to recover on.
 - Have **WinBox** ready. A `no-defaults` reset leaves no IP, so reconnect via
   **Neighbors → click the MAC address**, user `admin`, blank password. MAC-telnet and
   SSH will not work; this is WinBox-only.
-- Leave the fiber **unplugged** until Step 4 — the firewall lands first.
+- Leave both modem cables **unplugged** until Step 4 — the firewall lands first.
 
 ---
 
@@ -102,10 +142,8 @@ Before running it:
 /interface/bridge/add name=bridge-lan comment="LAN"
 
 /interface/bridge/port
-add bridge=bridge-lan interface=ether2
 add bridge=bridge-lan interface=ether3
 add bridge=bridge-lan interface=ether4
-add bridge=bridge-lan interface=ether5
 
 /ip/address/add address=192.168.20.1/24 interface=bridge-lan comment="LAN gateway"
 
@@ -118,7 +156,8 @@ add bridge=bridge-lan interface=ether5
 /ip/dns/set servers=1.1.1.1,9.9.9.9 allow-remote-requests=yes
 ```
 
-`ether1` is deliberately **not** a bridge port — it is WAN1.
+Only **ether3** and **ether4** — `ether1` and `ether2` are the two uplinks. `wifi1`
+joins the bridge in Step 7, once it's configured as an AP.
 
 DNS forwarders must not be `8.8.8.8` or `8.8.4.4`; both are pinned to specific WANs in
 Step 6, and a forwarder on a pinned address dies whenever that WAN does. Clients get
@@ -138,7 +177,8 @@ Renew the laptop's lease, then SSH to `192.168.20.1` and drop WinBox.
 
 ## Step 3 — Interface lists, NAT, firewall
 
-All of this lands **before** any WAN is connected, so the router is never exposed.
+All of this lands **before** either uplink is connected, so the router is never
+exposed. Both WAN members go in now, since both are known ethernet ports.
 
 ```routeros
 /interface/list/add name=WAN comment="uplinks"
@@ -147,6 +187,7 @@ All of this lands **before** any WAN is connected, so the router is never expose
 /interface/list/member
 add list=LAN interface=bridge-lan
 add list=WAN interface=ether1 comment="WAN1 TCI fiber"
+add list=WAN interface=ether2 comment="WAN2 Irancell TD-LTE"
 
 /ip/firewall/nat
 add chain=srcnat out-interface-list=WAN action=masquerade comment="NAT out any WAN"
@@ -169,14 +210,16 @@ add chain=forward action=accept in-interface-list=LAN out-interface-list=WAN \
 add chain=forward action=drop comment="drop everything else"
 ```
 
-Everything references the **lists**, so adding WAN2 in Step 5 needs no rule changes.
+Everything references the **lists**, so one masquerade rule and one forward rule cover
+both uplinks.
 
 The input catch-all matches `!LAN` rather than `WAN`, so interfaces that do not exist
 yet are denied by default. No `output` rules — RouterOS defaults that chain to accept.
 
 **Fasttrack is deliberately omitted.** Fasttracked connections bypass the routing
 decision, which is precisely what breaks distance-based failover — traffic keeps riding
-the dead link until conntrack expires.
+the dead link until conntrack expires. The ax lite's dual-core 800 MHz CPU handles a
+home fiber line without it, though it has less headroom than the ax³.
 
 ### Management hardening
 
@@ -191,80 +234,74 @@ the dead link until conntrack expires.
 
 ---
 
-## Step 4 — WAN1: TCI fiber on ether1
+## Step 4 — Both uplinks
 
 ```routeros
 /ip/dhcp-client/add interface=ether1 add-default-route=no use-peer-dns=no \
     use-peer-ntp=no disabled=no comment="WAN1 TCI fiber"
+
+/ip/dhcp-client/add interface=ether2 add-default-route=no use-peer-dns=no \
+    use-peer-ntp=no disabled=no comment="WAN2 Irancell"
 ```
 
-`add-default-route=no` is **required** — netwatch cannot disable a dynamically added
-route, so both default routes must be static.
+`add-default-route=no` is **required** on both — netwatch cannot disable a dynamically
+added route, so both default routes must be static.
 
-Plug the fiber into ether1, then:
+`use-peer-dns=no` keeps either modem from overwriting the DNS forwarders.
+
+Now plug in: **TCI fiber → ether1**, **Irancell → ether2**. Then:
 
 ```routeros
 /ip/dhcp-client/print detail
 ```
 
-Expect `status=bound` with `gateway=<TCI-GW>`.
+Expect both `status=bound`, with `gateway=<TCI-GW>` and `gateway=<IRANCELL-GW>`
+respectively. Confirm the leases land in the subnets you recorded in Step 0.
 
-**If it stays `searching...`** — this happened on the reference build:
+**If either stays `searching...`** — this happened on the reference build:
 
 ```routeros
 /ip/firewall/filter/add chain=input action=accept protocol=udp dst-port=68 \
     in-interface-list=WAN place-before=4 comment="DHCP client replies"
 ```
 
-Only add it if the lease genuinely fails; it opens a port that is otherwise closed.
+Only add it if a lease genuinely fails; it opens a port that is otherwise closed.
 
 ---
 
-## Step 5 — WAN2: Irancell station on the 2.4 GHz radio
+## Step 5 — Verify each uplink independently
 
-Set station mode and enable in **one** command. Enabling first would briefly broadcast
-an unsecured AP, because a freshly reset radio defaults to `ap` mode.
-
-```routeros
-/interface/wifi/set <WAN2-IF> configuration.mode=station disabled=no
-```
-
-Scan before configuring:
+Before building failover, prove both paths reach the internet. Add the pinned probe
+routes first — they let you test the backup while the primary carries traffic.
 
 ```routeros
-/interface/wifi/scan <WAN2-IF> duration=10
+/ip/route/add dst-address=8.8.8.8/32 gateway=<TCI-GW> comment="probe-WAN1-TCI"
+/ip/route/add dst-address=8.8.4.4/32 gateway=<IRANCELL-GW> comment="probe-WAN2-Irancell"
 ```
 
-Read the SSID **verbatim** — on the reference build the real SSID was `_mq8_2.4_`, not
-what had been typed from memory. Also check signal: better than **-70 dBm**, or the
-link will flap and cause false failovers. The reference build measured -57 dBm.
-
-If Irancell publishes one SSID across both bands (band steering), the station may latch
-onto 5 GHz. Either rename the 2.4 GHz network or lock the station by BSSID.
+Test each:
 
 ```routeros
-/interface/wifi/set <WAN2-IF> configuration.ssid="<IRANCELL-SSID>" \
-    security.authentication-types=wpa2-psk security.passphrase="<IRANCELL-PASS>"
+/ping 8.8.8.8 count=5
+/ping 8.8.4.4 count=5
 ```
 
-Confirm association — expect `state: authorized` and the modem's BSSID as `ap-address`:
+Both must return replies. Expect the Irancell path to show noticeably higher latency
+than fiber — that's normal for TD-LTE.
+
+Confirm each probe genuinely uses its own uplink:
 
 ```routeros
-/interface/wifi/monitor <WAN2-IF> once
+/tool/traceroute 8.8.8.8 count=1
+/tool/traceroute 8.8.4.4 count=1
 ```
 
-Join the WAN list and add the DHCP client:
-
-```routeros
-/interface/list/member/add list=WAN interface=<WAN2-IF> comment="WAN2 Irancell"
-
-/ip/dhcp-client/add interface=<WAN2-IF> add-default-route=no use-peer-dns=no \
-    use-peer-ntp=no disabled=no comment="WAN2 Irancell"
-```
+Hop 0 must be `<TCI-GW>` and `<IRANCELL-GW>` respectively. **If both show the same
+gateway, the pin failed** and everything built on top will monitor one link twice.
 
 ---
 
-## Step 6 — Routes: defaults, probes, blackholes
+## Step 6 — Default routes and blackhole backstops
 
 ```routeros
 # default routes
@@ -272,10 +309,6 @@ Join the WAN list and add the DHCP client:
     comment="WAN1-TCI-default"
 /ip/route/add dst-address=0.0.0.0/0 gateway=<IRANCELL-GW> distance=2 \
     comment="WAN2-Irancell-default"
-
-# pinned probe routes - never disabled
-/ip/route/add dst-address=8.8.8.8/32 gateway=<TCI-GW> comment="probe-WAN1-TCI"
-/ip/route/add dst-address=8.8.4.4/32 gateway=<IRANCELL-GW> comment="probe-WAN2-Irancell"
 
 # blackhole backstops - MANDATORY, see Traps
 /ip/route/add dst-address=8.8.8.8/32 distance=250 comment="probe-WAN1-blackhole" blackhole
@@ -288,50 +321,75 @@ Join the WAN list and add the DHCP client:
 Route **comments are load-bearing** — the netwatch scripts locate routes by comment
 string.
 
-### Validate the WAN2 probe before building on it
+**Verify:**
 
 ```routeros
-/tool/traceroute 8.8.4.4 count=1
+/ip/route/print
 ```
 
-Hop 0 must be `<IRANCELL-GW>`. Then let netwatch run in Step 9 and confirm the entry
-reports `up`.
+Expect the distance-1 default flagged `As`, the distance-2 default plain `s` (standby),
+both `/32` probes `As`, and both blackholes present without `A`.
 
-> On the reference build the original WAN2 probe `1.0.0.1` answered **10/10 manual
-> pings at 0% loss** while netwatch scored **27 of 27 tests as failed**. Cloudflare
-> deprioritises ICMP and it did not survive netwatch's probe pattern through CGNAT.
-> If `8.8.4.4` misbehaves over Irancell, try `9.9.9.9` and repoint the probe and
-> blackhole routes to match.
+### If the WAN2 probe misbehaves
+
+On the reference build the original WAN2 probe `1.0.0.1` answered **10/10 manual pings
+at 0% loss** while netwatch scored **27 of 27 tests as failed** — Cloudflare
+deprioritises ICMP and it did not survive netwatch's probe pattern through CGNAT. If
+`8.8.4.4` shows the same behaviour over Irancell in Step 9, try `9.9.9.9` and repoint
+both the probe and blackhole routes to match.
 
 ---
 
-## Step 7 — Client AP on the 5 GHz radio
+## Step 7 — Client AP on wifi1
+
+The radio is dedicated to clients, so this is a plain AP — no station mode, no virtual
+interface, and it chooses its own channel.
 
 ```routeros
-/interface/wifi/set <AP-IF> configuration.mode=ap configuration.ssid="<AP-SSID>" \
+/interface/wifi/set wifi1 configuration.mode=ap configuration.ssid="<AP-SSID>" \
     security.authentication-types=wpa2-psk,wpa3-psk \
     security.passphrase="<AP-PASS>" \
-    channel.band=5ghz-ax channel.width=20/40/80mhz disabled=no
+    channel.band=2ghz-ax channel.width=20mhz disabled=no
 
-/interface/wifi/set <AP-IF> channel.frequency=5180
-
-/interface/bridge/port/add bridge=bridge-lan interface=<AP-IF> comment="5GHz AP"
+/interface/bridge/port/add bridge=bridge-lan interface=wifi1 comment="2.4GHz AP"
 ```
 
-**Pin a non-DFS channel** — `5180`, `5200`, `5220`, or `5240`. Left on auto, the
-reference build selected `5500`, a DFS channel (trailing `D` in the channel list) which
-requires a radar availability check, must be vacated on radar detection, and is
-discovered slowly or not at all by many clients.
+**Pick a clean channel.** Scan the neighbourhood first:
+
+```routeros
+/interface/wifi/scan wifi1 duration=10
+```
+
+Note which channels the strongest neighbours occupy, then pin one of the three
+non-overlapping options — **2412 (ch 1)**, **2437 (ch 6)**, or **2462 (ch 11)**:
+
+```routeros
+/interface/wifi/set wifi1 channel.frequency=2437
+```
+
+**`width=20mhz` is deliberate.** 40 MHz on 2.4 GHz consumes most of the band and, in
+any typical apartment, causes more contention than the extra width recovers. On a
+single-radio device serving all clients, 20 MHz is the more reliable choice.
 
 `wpa2-psk,wpa3-psk` is WPA2/WPA3 transition mode; drop `wpa3-psk` if an older device
 refuses to associate.
 
-The country defaults to `Latvia` and governs legal channels and transmit power. Find
-the accepted spelling with tab completion — plain `Iran` is rejected:
+Country defaults to `Latvia` and governs legal channels and transmit power. Find the
+accepted spelling with tab completion — plain `Iran` is rejected:
 
 ```routeros
-/interface/wifi/set <AP-IF> configuration.country=ir<TAB>
+/interface/wifi/set wifi1 configuration.country=ir<TAB>
 ```
+
+**Verify:**
+
+```routeros
+/interface/wifi/print
+/interface/wifi/monitor wifi1 once
+```
+
+Expect `state: running`. The `R` flag appears once a client associates. Connect a phone
+and confirm it gets a `192.168.20.x` address with working internet.
 
 ---
 
@@ -366,8 +424,8 @@ that happily matches the `0`. Escaping the dots makes `192\.168\.1\.` fail to ma
 }
 ```
 
-**Adjust both patterns to the actual modem subnets.** The `wan1-down` pattern must
-match the **fiber** subnet; the `wan1-up` pattern must match the **Irancell** subnet.
+**Adjust both patterns to the actual modem subnets.** The `wan1-down` pattern must match
+the **fiber** subnet; the `wan1-up` pattern must match the **Irancell** subnet.
 
 Keep the flush **scoped**. A blanket `remove [find]` wipes the entire connection table
 including the SSH session to the router, disconnecting you on every failover.
@@ -411,9 +469,9 @@ it report `down` permanently regardless of probe results.
 Scripts are referenced as `/system script run <name>` — netwatch's script fields hold
 code, not references.
 
-The `WAN2-Irancell` monitor **only logs** and changes no routes: Irancell is already
-the lowest-priority path with nothing to demote it to. Its value is telling you the
-backup has silently died before you need it.
+The `WAN2-Irancell` monitor **only logs** and changes no routes: Irancell is already the
+lowest-priority path with nothing to demote it to. Its value is telling you the backup
+has silently died before you need it.
 
 Those thresholds are **anti-flap tuning, not cosmetics**. Netwatch defaults produced
 three false failovers in seven minutes on the reference build — and the backup monitor
@@ -427,6 +485,9 @@ several prints:
 ```routeros
 /tool/netwatch/print
 ```
+
+If a `since` timestamp keeps resetting, the link is flapping and the thresholds need
+loosening further — not tightening.
 
 ---
 
@@ -442,10 +503,16 @@ several prints:
 Both DHCP clients run `use-peer-ntp=no`, so nothing else sets the clock. Without this
 the log timestamps drift and outage postmortems are worthless.
 
-### Test A — simulated uplink loss
+### Test A — cable pull
 
-Blackholes only the probe. Cable stays up, lease intact, modem healthy — the exact
-failure mode link-level detection cannot see.
+Unplug the fiber from `ether1`. Two mechanisms fire together: the connected route
+disappears so the distance-1 default goes inactive on its own, and netwatch records a
+`down`. Traffic should be on Irancell within ~15 s. Plug it back and confirm failback.
+
+### Test B — simulated uplink loss
+
+The case link-state detection **cannot** see: cable up, lease intact, modem healthy,
+but no internet beyond it.
 
 ```routeros
 /ip/firewall/filter/add chain=output action=drop dst-address=8.8.8.8 \
@@ -457,7 +524,7 @@ failure mode link-level detection cannot see.
 
 Reference build result: down → failover → up → failback in **18 seconds**.
 
-### Test B — real modem power-cycle
+### Test C — real modem power-cycle
 
 1. Power off the TCI modem
 2. Confirm traffic moves to Irancell (~15 s)
@@ -517,8 +584,8 @@ further fallback.
 /tool/traceroute 1.1.1.1 count=1
 ```
 
-Hop 0 is the gateway actually in use. **Do not test with `8.8.8.8` or `8.8.4.4`** —
-both are pinned and always report their own WAN regardless of which is active.
+Hop 0 is the gateway actually in use. **Do not test with `8.8.8.8` or `8.8.4.4`** — both
+are pinned and always report their own WAN regardless of which is active.
 
 ### Failover history
 
@@ -535,8 +602,8 @@ Carried over from the reference build. None are recoverable from a config export
 ### 1. Blackhole routes are mandatory
 
 Without them, powering off a modem deactivates that WAN's pinned probe route, so
-netwatch's pings fall through to `0.0.0.0/0` and answer **over the other WAN**.
-Netwatch reports the dead link as `up` for the whole outage.
+netwatch's pings fall through to `0.0.0.0/0` and answer **over the other WAN**. Netwatch
+reports the dead link as `up` for the whole outage.
 
 Traffic still moves to the backup by link-level failover, but no `down` is recorded —
 and with no `down` there is no `down → up` edge, so the `up` script never fires and the
@@ -560,6 +627,11 @@ Step 9.
 
 Always use named scripts. See Step 9.
 
+### 5. Only two wired LAN ports
+
+`ether1` and `ether2` are uplinks. If more than two wired devices are needed, add an
+unmanaged switch on `ether4` — do **not** repurpose an uplink port.
+
 ### RouterOS 7.23 syntax notes
 
 | Wrong | Right |
@@ -573,20 +645,24 @@ Always use named scripts. See Step 9.
 
 ## Checklist
 
-- [ ] Step 0 — board, RouterOS version, **radio band mapping** recorded
+- [ ] Step 0 — board confirmed `hAP ax lite`, `wifi-qcom` package, port count noted
+- [ ] RouterOS upgraded to 7.13+
 - [ ] All three subnets confirmed distinct
 - [ ] `<IRANCELL-GW>` verified (not assumed)
-- [ ] Reset performed, laptop on ether2–5
-- [ ] LAN up, SSH to `192.168.20.1` working
-- [ ] Firewall and NAT in place **before** any WAN connected
-- [ ] WAN1 bound, `/ping 8.8.8.8` works
-- [ ] Irancell SSID read from scan, signal better than -70 dBm
-- [ ] WAN2 bound, traceroute hop 0 = `<IRANCELL-GW>`
+- [ ] Reset performed over cable, laptop on ether3/ether4
+- [ ] LAN up on ether3–4, SSH to `192.168.20.1` working
+- [ ] Firewall and NAT in place **before** either uplink connected
+- [ ] TCI on `ether1`, Irancell on `ether2`, both leases `bound`
+- [ ] Both probes ping successfully
+- [ ] Traceroute confirms each probe uses its own gateway
 - [ ] All six routes present, both blackholes flagged
+- [ ] AP running on a clean channel (1, 6, or 11) at 20 MHz
+- [ ] Clients getting `192.168.20.x` over WiFi with internet
 - [ ] Scripts use **escaped-dot** regex matching the real subnets
 - [ ] Scripts tested manually before netwatch
 - [ ] Both netwatch entries `up` and stable
-- [ ] Test A passes (simulated loss)
-- [ ] Test B passes (modem power-cycle, waited 3–5 min)
+- [ ] Test A passes (cable pull)
+- [ ] Test B passes (simulated loss)
+- [ ] Test C passes (modem power-cycle, waited 3–5 min)
 - [ ] NTP synchronised
 - [ ] `/export` downloaded off the device
