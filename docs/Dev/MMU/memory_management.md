@@ -71,9 +71,9 @@ ws# Memory Management
 ```bash
 +--------------------+
 |    ...             |
-|    Code     ┑      |
+|    Code     ┑     |
 |    Data  section   |
-|    Heap     ┙      |
+|    Heap     ┙     |
 |    as same as      |
 |    above           |
 |    ...             |
