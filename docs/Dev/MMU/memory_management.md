@@ -22,58 +22,80 @@ ws# Memory Management
             +------------------+
 ```
 
-## Data Segment
-
 - Initialized (data)
 - Uninitialized (bss)
 - Read-Only Section
 - Read-Write Section
 
+## Sections
+
+ELF/EXE OS file structure
+
+| Section | Contents | Access |
+| - | - | - |
+| .text | Machine code | read + execute |
+| .rodata | Constant data (string literals, tables) | read-only |
+| .data | Initialized global data | read + write |
+| .bss | Uninitialized global data (zeroed) | read + write |
+
+## Data Segment
+
 ```bash
-+--------------------+
-|   Code Segment     |
-|                    |
-|   Instructions     |
-|   of the Program   |
-|                    |
-+--------------------+
-|   Data Segment     |
-|                    |
-| Initialized Data   |   <-- .data section / Modifiable Data (R.W.)
-| (static, globals,  |
-|          e.g.)     |
-| Constants          |   <-- .rodata section (or within .data)
-|                    |
-+ -   -   -   -   -  +
-|                    |
-| Uninitialized      |   <-- .bss section / Zeroed Data
-|   Data (zeroed)    |
-| (globals without   |
-|  explicit values)  |
-|                    |
-+--------------------+
-|                    |
-|   Heap Segment     |
-|                    |
-|  (Dynamic Memory)  |
-|                    |
-+--------------------+
-|   Stack Segment    |
-|                    |
-|   Local Variables  |
-|   and Functions    |
-|                    |
-+--------------------+
+High addresses
++---------------------------+
+| Stack                     |  ← grows downward ↓
+| - local variables         |
+| - function call frames    |
+| - return addresses        |
+| - saved registers         |
++---------------------------+
+|          ...              |  (empty space)
++---------------------------+
+| Heap                      |  ← grows upward ↑
+| - dynamic allocations     |
++---------------------------+
+| .bss                      |  read/write (zeroed)
+| - uninitialized globals   |
++---------------------------+
+| .data                     |  read/write (initialized)
+| - initialized globals     |
+| - static variables        |
++---------------------------+
+| .rodata                   |  read-only
+| - string literals         |
+| - constants               |
++---------------------------+
+| .text                     |  read + execute
+| - machine instructions    |
++---------------------------+
+Low addresses
 ```
+
+📜 .text و .rodata → داخل Code/Text Segment
+
+این بخش نیز در عمل درست است، اما باید دقت کرد که .rodata «داده» است، نه «کد». با این حال، چون هر دو فقط‌خواندنی هستند (.text حتی اجراپذیر)، لینکر معمولاً آن‌ها را در یک سگمنت فقط‌خواندنی مشترک به نام Text Segment (یا Code Segment) قرار می‌دهد:
+
+    .text: دستورالعمل‌های ماشین → خواندن + اجرا.
+
+    .rodata: داده‌های ثابت (String Literalها، جدول‌ها) → فقط خواندن.
+
+گاهی لینکرها .rodata را در یک سگمنت فقط‌خواندنی جداگانه قرار می‌دهند، اما در هر صورت هرگز با داده‌های قابل نوشتن (.data/.bss) در یک سگمنت قرار نمی‌گیرد.
+
+### Section (file) + Segment (memory)
+
+| Sections | Typical segment | Key characteristic |
+| :--- | :--- | :--- |
+| **`.data` + `.bss`** | **Data Segment** | **Writable** |
+| **`.text` + `.rodata`** | **Code/Text Segment** | **Read-only** (`.text` is also executable) |
 
 ## Share Memory Structure For a Thread
 
 ```bash
 +--------------------+
 |    ...             |
-|    Code     ┑     |
+|    Code     ┑      |
 |    Data  section   |
-|    Heap     ┙     |
+|    Heap     ┙      |
 |    as same as      |
 |    above           |
 |    ...             |
